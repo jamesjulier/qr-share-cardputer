@@ -10,24 +10,28 @@ open in the phone's browser.
 ## What you can do
 
 - Look through folders, with thumbnails for photos
-- View photos and save them to your phone
+- View photos and save them to your phone, one at a time or several as a zip
 - Play or download other files
 - Send files from your phone to the CardputerZero
-- Jump straight to your [Phim Thô](https://github.com/shrimpapplepro/phimtho-zero) photos, if you use that camera app
+- See the photos from all your camera apps on one page, newest first
 
 ## Use it
 
 1. Put the phone and the CardputerZero on the same network.
 2. Open **QR Share** in the launcher.
 3. Scan the code. If you can't scan it, type the address and password shown beside it.
-4. Press **Esc** to close the app and stop sharing.
+4. To open your photos directly, press **P** before scanning. Press **P** again to go back to all files.
+5. Press **Esc** to close the app and stop sharing.
+
+The photos page shows pictures saved anywhere inside the `Pictures` folder. On an iPhone, a zip is
+saved to the Files app: tap it there to unpack it.
 
 If the page does not load, the phone is probably on a different network. Some routers also keep guest
 or smart-home Wi-Fi separate from everything else.
 
 ## Privacy and safety
 
-- Files are shared only while the app is open.
+- Files are shared only while the app is open. Sharing also stops after 10 minutes without use, and any key starts it again with a new password.
 - Each launch makes a new random password, which is inside the QR code. Anyone who can see the screen can use it.
 - Only the home folder is shown. Hidden files and folders, such as `.ssh`, are never shown.
 - Nothing can be deleted or overwritten from the phone. A file sent with a name already in use gets a number added.

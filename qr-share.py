@@ -6,7 +6,7 @@ run. Sharing exists only while the app is open. Hidden files are never served,
 and nothing can be deleted or overwritten from the phone.
 """
 import argparse, errno, fcntl, hmac, html, io, json, mimetypes, mmap, os, secrets
-import select, shutil, signal, socket, struct, subprocess, sys, threading, time
+import select, shutil, signal, socket, struct, subprocess, sys, threading, time, zlib
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -20,6 +20,10 @@ INLINE = ("image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp",
           "video/", "audio/", "application/pdf", "text/plain")
 KEEP_FREE = 200 * 1024 * 1024
 SESSION_ACTIVE = 120
+IDLE_STOP = 600  # seconds without phone activity before sharing stops
+PHOTOS = "Pictures"  # every camera app saves somewhere under here
+PHOTOS_MAX = 500
+ZIP_LIMIT = 4_000_000_000  # stay inside the plain zip format every phone can open
 
 
 class Share:
@@ -30,12 +34,35 @@ class Share:
         self.lock = threading.Lock()
         self.thumb_slots = threading.Semaphore(2)
         self.thumbs = {}
+        self.used = time.monotonic()
+
+    def touch(self):
+        self.used = time.monotonic()
+
+    def idle(self):
+        return time.monotonic() - self.used > IDLE_STOP
+
+    def photos(self):
+        """Newest pictures from any app, as (path below the root, stat)."""
+        found, top = [], self.resolve(PHOTOS)
+        for folder, dirs, names in os.walk(top) if top else ():
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for n in names:
+                rel = os.path.relpath(os.path.join(folder, n), self.root)
+                if os.path.splitext(n)[1].lower() in IMAGES and self.resolve(rel):
+                    try:
+                        found.append((rel, os.stat(os.path.join(folder, n))))
+                    except OSError:
+                        pass
+        found.sort(key=lambda x: (-x[1].st_mtime, x[0]))
+        return found[:PHOTOS_MAX]
 
     def login(self, code):
         code = (code or "").strip().upper()
         if not hmac.compare_digest(code.encode(), self.code.encode()):
             time.sleep(0.5)
             return None
+        self.touch()
         sid = secrets.token_urlsafe(24)
         with self.lock:
             self.sessions[sid] = time.monotonic()
@@ -45,7 +72,7 @@ class Share:
         with self.lock:
             if sid not in self.sessions:
                 return False
-            self.sessions[sid] = time.monotonic()
+            self.sessions[sid] = self.used = time.monotonic()
             return True
 
     def active(self):
@@ -89,6 +116,41 @@ class Share:
         return data
 
 
+def zip_plan(items):
+    """Total bytes of an uncompressed zip of (name, path, size, mtime) items."""
+    return 22 + sum(30 + 46 + 2 * len(n) + size for n, _, size, _ in items)
+
+
+def zip_stream(items):
+    """Yield that zip in pieces. Each file is read once for its checksum, then sent."""
+    index, offset = [], 0
+    for name, path, size, mtime in items:
+        t = time.localtime(max(mtime, 315619200))  # zip dates start in 1980
+        when = (t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec // 2, (t.tm_year - 1980) << 9 | t.tm_mon << 5 | t.tm_mday)
+        with open(path, "rb") as f:
+            crc, left = 0, size
+            while left:
+                chunk = f.read(min(262144, left))
+                if not chunk:
+                    raise OSError("file changed while it was being sent")
+                crc = zlib.crc32(chunk, crc)
+                left -= len(chunk)
+            meta = struct.pack("<HHHHHIIIHH", 20, 0x800, 0, *when, crc, size, size, len(name), 0)
+            yield b"PK\3\4" + meta + name
+            f.seek(0)
+            left = size
+            while left:
+                chunk = f.read(min(262144, left))
+                if not chunk:
+                    raise OSError("file changed while it was being sent")
+                yield chunk
+                left -= len(chunk)
+        index.append(b"PK\1\2" + struct.pack("<H", 20) + meta + struct.pack("<HHHII", 0, 0, 0, 0, offset) + name)
+        offset += 30 + len(name) + size
+    listing = b"".join(index)
+    yield listing + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, len(index), len(index), len(listing), offset, 0)
+
+
 def size_text(n):
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
@@ -110,6 +172,11 @@ nav{color:var(--dim);font-size:15px;overflow-wrap:anywhere}nav a{display:inline-
 button,.btn{font:inherit;font-weight:600;color:var(--bg);background:var(--go);border:0;border-radius:8px;padding:11px 16px;display:inline-block}
 input[name=k]{font:inherit;width:100%;padding:12px;margin:12px 0;border:1px solid var(--dim);border-radius:8px;background:var(--card);color:var(--ink)}
 #msg{color:var(--dim);margin-left:10px}.photo img{width:100%;max-height:74vh;object-fit:contain;display:block;margin:12px 0}
+.pick{display:none}.sel .pick{display:block;width:24px;height:24px;margin:0;accent-color:var(--go)}
+.tile{position:relative;display:grid}.tile .pick{position:absolute;right:6px;bottom:6px;pointer-events:none}
+.sel .tile:has(:checked) img{opacity:.55}.sel li{display:flex;align-items:center}.sel li a{flex:1;min-width:0}.sel li .pick{margin-left:14px;pointer-events:none}
+#bar{display:none}.sel #bar{display:flex;flex-wrap:wrap;position:sticky;bottom:0;background:var(--bg);padding:12px 0;border-top:1px solid var(--line)}
+.plain{background:none;color:var(--go);padding:11px 4px}button:disabled{opacity:.45}.sel #up,.sel #choose{display:none}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px}
 """
 
@@ -123,6 +190,22 @@ pick.onchange=async()=>{let n=0,all=[...pick.files];
   x.onload=()=>x.status==201?ok():bad(x.responseText);x.onerror=()=>bad('Connection lost');x.send(f)});n++}
   catch(e){msg.textContent=f.name+' was not sent: '+e;return}}
  location.reload()};
+"""
+
+
+SELECT_JS = """
+const zf=document.getElementById('zip'),picks=[...zf.querySelectorAll('.pick')],go=document.getElementById('go'),
+ all=document.getElementById('all'),count=document.getElementById('count');
+const show=()=>{const n=picks.filter(p=>p.checked).length;go.disabled=!n;count.textContent=n+' chosen';
+ all.textContent=n==picks.length?'None':'All'};
+const mode=on=>{document.body.classList.toggle('sel',on);if(!on)picks.forEach(p=>p.checked=false);show()};
+document.getElementById('choose').onclick=()=>mode(true);document.getElementById('cancel').onclick=()=>mode(false);
+all.onclick=()=>{const on=picks.some(p=>!p.checked);picks.forEach(p=>p.checked=on);show()};
+zf.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||!document.body.classList.contains('sel'))return;
+ const p=a.parentNode.querySelector('.pick');if(p){e.preventDefault();p.checked=!p.checked;show()}});
+zf.onsubmit=()=>{const every=picks.every(p=>p.checked);document.getElementById('every').disabled=!every;
+ if(every){picks.forEach(p=>p.disabled=true);setTimeout(()=>picks.forEach(p=>p.disabled=false),500)}};
+addEventListener('pageshow',()=>mode(false));
 """
 
 
@@ -183,33 +266,38 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return bool(c) and self.share.valid(c.value)
 
-    def welcome(self, code):
+    def welcome(self, code, photos=False):
         sid = self.share.login(code)
         if not sid:
             return self.login_page(wrong=True)
         # Lax, not Strict: the phone arrives here from its camera app.
-        self.reply(303, headers=[("Location", "/b/"), ("Cache-Control", "no-store"),
+        dest = "/p/" if photos else "/b/"
+        self.reply(303, headers=[("Location", dest), ("Cache-Control", "no-store"),
                                  ("Set-Cookie", f"qrshare={sid}; HttpOnly; SameSite=Lax; Path=/")])
 
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/":
-            key = parse_qs(url.query).get("k")
-            if key:
-                return self.welcome(key[0])
+            query = parse_qs(url.query, keep_blank_values=True)
+            if "k" in query:
+                return self.welcome(query["k"][0], "p" in query)
             if self.logged_in():
                 return self.reply(303, headers=[("Location", "/b/")])
             return self.login_page()
         if not self.logged_in():
             return self.login_page()
+        if url.path == "/p/":
+            return self.gallery()
         kind, rel = url.path[:3], unquote(url.path[3:], errors="surrogateescape")
-        path = self.share.resolve(rel) if kind in ("/b/", "/v/", "/f/", "/t/") else None
+        path = self.share.resolve(rel) if kind in ("/b/", "/v/", "/f/", "/t/", "/z/") else None
         try:
             if path and kind == "/b/" and os.path.isdir(path):
                 return self.browse(path, rel.strip("/"))
+            if path and kind == "/z/" and os.path.isdir(path):
+                return self.send_zip(path, parse_qs(url.query))
             if path and os.path.isfile(path):
                 if kind == "/v/":
-                    return self.view(path, rel)
+                    return self.view(path, rel, "p" in parse_qs(url.query, keep_blank_values=True))
                 if kind == "/f/":
                     return self.send_file(path, "dl" in parse_qs(url.query, keep_blank_values=True))
                 if kind == "/t/":
@@ -266,49 +354,113 @@ class Handler(BaseHTTPRequestHandler):
             out.append(f'<a href="/b/{acc}">{html.escape(p)}</a>')
         return "<nav>" + " / ".join(out) + "</nav>"
 
+    def tick(self, name):
+        name = html.escape(name)
+        return f'<input class=pick type=checkbox name=n value="{name}" aria-label="Choose {name}">'
+
+    def grid(self, items, query=""):
+        return "<div class=grid>" + "".join(
+            f'<div class=tile><a href="/v/{q}{query}"><img loading=lazy src="/t/{q}" alt="{html.escape(n)}"></a>{self.tick(n)}</div>'
+            for n, q in items) + "</div>"
+
+    def choose_bar(self):
+        return ('<input type=hidden name=all value=1 id=every disabled>'
+                '<div class=row id=bar><button id=go>Save as zip</button><span id=count role=status></span>'
+                '<button type=button class=plain id=all>All</button>'
+                '<button type=button class=plain id=cancel>Cancel</button></div></form>'
+                '<p><button type=button id=choose>Choose files to save</button></p>')
+
+    def gallery(self):
+        photos = self.share.photos()
+        body = ["<nav><a href=/b/>Files</a></nav><h1>Photos</h1>"]
+        if photos:
+            if len(photos) == PHOTOS_MAX:
+                body.append(f"<p>Showing the newest {PHOTOS_MAX}. Older ones are in the Pictures folder.</p>")
+            body.append('<form id=zip action="/z/"><input type=hidden name=photos value=1>')
+            body.append(self.grid([(n, quote(n, safe="", errors="surrogateescape")) for n, _ in photos], "?p"))
+            body.append(self.choose_bar())
+        else:
+            body.append("<p>No photos yet. Pictures saved by any camera app will appear here.</p>")
+        self.page("Photos", "".join(body), script=SELECT_JS if photos else None)
+
     def browse(self, path, rel):
         folders, photos, files = self.entries(path)
         base = quote(rel + "/" if rel else "", errors="surrogateescape")
         q = lambda name: base + quote(name, safe="", errors="surrogateescape")
         body = [self.crumbs(rel), f"<h1>{html.escape(rel.split('/')[-1] or 'CardputerZero')}</h1>"]
-        shots = self.share.resolve("Pictures/DCIM/PhimTho")
-        if not rel and shots and os.path.isdir(shots):
-            body.append('<p><a class=btn href="/b/Pictures/DCIM/PhimTho/">Retro Camera photos</a></p>')
+        if not rel and self.share.photos():
+            body.append('<p><a class=btn href=/p/>All photos</a></p>')
         if folders:
             body.append("<ul class=list>" + "".join(
                 f'<li><a href="/b/{q(n)}/"><span>{html.escape(n)}</span><span>Folder</span></a>'
                 for n, _ in folders) + "</ul>")
+        if photos or files:
+            body.append(f'<form id=zip action="/z/{base}">')
         if photos:
-            body.append("<div class=grid>" + "".join(
-                f'<a href="/v/{q(n)}"><img loading=lazy src="/t/{q(n)}" alt="{html.escape(n)}"></a>'
-                for n, _ in photos) + "</div>")
+            body.append(self.grid([(n, q(n)) for n, _ in photos]))
         if files:
             body.append("<ul class=list>" + "".join(
-                f'<li><a href="/f/{q(n)}"><span>{html.escape(n)}</span><span>{size_text(st.st_size)}</span></a>'
+                f'<li>{self.tick(n)}<a href="/f/{q(n)}"><span>{html.escape(n)}</span><span>{size_text(st.st_size)}</span></a>'
                 for n, st in files) + "</ul>")
+        if photos or files:
+            body.append(self.choose_bar())
         if not (folders or photos or files):
             body.append("<p>This folder is empty.</p>")
-        script = None
+        script = SELECT_JS if photos or files else ""
         if os.access(path, os.W_OK):
             body.append(f'<input id=pick type=file multiple hidden data-url="/u/{base}">'
                         "<button id=up>Send files here</button><span id=msg role=status></span>")
-            script = UPLOAD_JS
+            script += UPLOAD_JS
         self.page(rel or "CardputerZero", "".join(body).encode("utf-8", "replace").decode(), script=script)
 
-    def view(self, path, rel):
+    def view(self, path, rel, gallery=False):
         folder, _, name = rel.strip("/").rpartition("/")
         q = lambda n: quote((folder + "/" if folder else "") + n, errors="surrogateescape")
-        names = [n for n, _ in self.entries(os.path.dirname(path))[1]]
+        back, more = self.crumbs(folder), ""
+        names = [n for n, _ in (self.share.photos() if gallery else self.entries(os.path.dirname(path))[1])]
+        if gallery:
+            here, q = rel.strip("/"), lambda n: quote(n, safe="", errors="surrogateescape")
+            back, more = "<nav><a href=/b/>Files</a> / <a href=/p/>Photos</a></nav>", "?p"
+        else:
+            here = name
         links = ["<span></span>", "<span></span>"]
-        if name in names:
-            i = names.index(name)
+        if here in names:
+            i = names.index(here)
             if i:
-                links[0] = f'<a href="/v/{q(names[i-1])}">Newer</a>'
+                links[0] = f'<a href="/v/{q(names[i-1])}{more}">Newer</a>'
             if i + 1 < len(names):
-                links[1] = f'<a href="/v/{q(names[i+1])}">Older</a>'
-        self.page(name, f'{self.crumbs(folder)}<div class=photo><img src="/f/{q(name)}" alt="{html.escape(name)}"></div>'
-                  f'<div class=row>{links[0]}<a class=btn href="/f/{q(name)}?dl">Save photo</a>{links[1]}</div>'
+                links[1] = f'<a href="/v/{q(names[i+1])}{more}">Older</a>'
+        self.page(name, f'{back}<div class=photo><img src="/f/{q(here)}" alt="{html.escape(name)}"></div>'
+                  f'<div class=row>{links[0]}<a class=btn href="/f/{q(here)}?dl">Save photo</a>{links[1]}</div>'
                   f"<p>{html.escape(name)}, {size_text(os.path.getsize(path))}</p>")
+
+    def send_zip(self, folder, query):
+        gallery = "photos" in query
+        found = self.share.photos() if gallery else sum(self.entries(folder)[1:], [])
+        wanted = set(query.get("n", []))
+        items = [(n.encode("utf-8", "replace"), os.path.join(folder, n), st.st_size, st.st_mtime)
+                 for n, st in found if "all" in query or n in wanted]
+        total = zip_plan(items)
+        if not items or total > ZIP_LIMIT or len(items) > 65000:
+            why = "Choose at least one file." if not items else "That is too much for one zip. Choose fewer files."
+            return self.page("Nothing saved", f"<h1>Nothing saved</h1><p>{why}</p>"
+                             f'<p><a href="{quote(urlsplit(self.path).path.replace("/z/", "/b/", 1), safe="/%")}">Back to the folder</a></p>', 400)
+        name = "Photos" if gallery else "CardputerZero" if folder == self.share.root else os.path.basename(folder)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name, safe='', errors='replace')}.zip")
+        self.send_header("Cache-Control", "no-store")
+        self.common()
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            for chunk in zip_stream(items):
+                self.wfile.write(chunk)
+                self.share.touch()
+        except OSError:
+            self.close_connection = True  # a short download shows as failed on the phone
 
     def send_file(self, path, download):
         with open(path, "rb") as f:
@@ -350,13 +502,29 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     break
                 self.wfile.write(chunk)
+                self.share.touch()
                 left -= len(chunk)
 
     def do_PUT(self):
         self.close_connection = True
-        say = lambda status, text: self.reply(status, text, "text/plain; charset=utf-8")
+        left = 0
+
+        def say(status, text):
+            # Read what is still arriving, or the phone reports a lost connection, not the reason.
+            end, rest = time.monotonic() + 30, left
+            while rest > 0 and time.monotonic() < end:
+                chunk = self.rfile.read(min(262144, rest))
+                if not chunk:
+                    break
+                rest -= len(chunk)
+            self.reply(status, text, "text/plain; charset=utf-8")
+
         if not self.logged_in():
             return say(401, "Scan the QR code again")
+        try:
+            left = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            left = -1
         url = urlsplit(self.path)
         folder = self.share.resolve(unquote(url.path[3:], errors="surrogateescape")) if url.path.startswith("/u/") else None
         name = parse_qs(url.query).get("name", [""])[0]
@@ -364,10 +532,6 @@ class Handler(BaseHTTPRequestHandler):
             return say(404, "Folder not found")
         if not name or name.startswith(".") or "/" in name or "\0" in name or len(name.encode("utf-8", "replace")) > 200:
             return say(400, "That file name cannot be used")
-        try:
-            left = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            left = -1
         if left < 0:
             return say(411, "File size missing")
         if left > shutil.disk_usage(folder).free - KEEP_FREE:
@@ -380,6 +544,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not chunk:
                         return
                     f.write(chunk)
+                    self.share.touch()
                     left -= len(chunk)
             stem, ext = os.path.splitext(name)
             for i in range(1, 1000):
@@ -446,13 +611,18 @@ def wifi_name(iface):
     return "Wi-Fi"
 
 
-def draw_screen(ip, port, code, wifi, active, size=(320, 170)):
+def draw_screen(ip, port, code, wifi, active, photos=False, stopped=False, size=(320, 170)):
     from PIL import Image, ImageDraw, ImageFont
     fonts = "/usr/share/fonts/truetype/dejavu/"
     font = lambda n, bold=False: ImageFont.truetype(fonts + ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"), n)
     im = Image.new("RGB", size, (16, 18, 22))
     d = ImageDraw.Draw(im)
     ink, dim, ok = (245, 245, 242), (168, 173, 182), (120, 220, 150)
+    if stopped:
+        d.text((16, 34), "Sharing stopped", font=font(24, True), fill=ink)
+        d.text((16, 72), "No phone used it for a while.\nPress any key to share again.", font=font(14), fill=dim)
+        d.text((16, 144), "Esc to close", font=font(12), fill=dim)
+        return im
     if not ip:
         d.text((16, 40), "No Wi-Fi", font=font(24, True), fill=ink)
         d.text((16, 78), "Connect in Settings.\nThe QR code will then appear.", font=font(14), fill=dim)
@@ -460,7 +630,7 @@ def draw_screen(ip, port, code, wifi, active, size=(320, 170)):
         return im
     import qrcode
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=4)
-    qr.add_data(f"http://{ip}:{port}/?k={code}")
+    qr.add_data(f"http://{ip}:{port}/?k={code}{'&p' if photos else ''}")
     qr.make(fit=True)
     grid = qr.get_matrix()
     scale = 164 // len(grid)
@@ -481,14 +651,14 @@ def draw_screen(ip, port, code, wifi, active, size=(320, 170)):
             text = text[:-2] + "…"
         d.text((x, y), text, font=font(n, bold), fill=fill)
 
-    fit(8, "Scan to open", 17, ink, True)
+    fit(8, "Scan for photos" if photos else "Scan for files", 17, ink, True)
     fit(33, "Phone on Wi-Fi:", 12, dim)
     fit(47, wifi, 14, ink)
     fit(70, "Or type:", 12, dim)
     fit(84, f"{ip}:{port}", 14, ink)
     fit(105, code, 20, ink, True)
     fit(132, f"{active} connected" if active else "Waiting for phone", 12, ok if active else dim)
-    fit(149, "Esc to close", 12, dim)
+    fit(149, "P: all files   Esc: close" if photos else "P: photos   Esc: close", 12, dim)
     return im
 
 
@@ -551,25 +721,37 @@ def main():
         return
     from evdev import ecodes
     panel, keys = Panel(), keyboards()
-    last, wifi, iface_ip, checked = None, "", (None, None), -99
+    last, wifi, iface_ip, checked, photos = None, "", (None, None), None, False
     while not stop.is_set():
         now = time.monotonic()
-        if now - checked > 5:
+        if checked is None or now - checked > 5:
             fresh = address()
-            if fresh != iface_ip or checked < 0:
+            if fresh != iface_ip or checked is None:
                 iface_ip, wifi = fresh, wifi_name(fresh[0])
             checked = now
-        state = (iface_ip[1], port, share.code, wifi, share.active())
+        if srv and share.idle():
+            srv.shutdown()
+            srv.server_close()
+            share.sessions.clear()  # ends any phone still holding a connection
+            srv = None
+        state = (iface_ip[1], port, share.code, wifi, share.active(), photos, srv is None)
         if state != last:
             panel.show(draw_screen(*state, size=(panel.w, panel.h)))
             last = state
-        ready = select.select(keys, [], [], 0.5)[0]
-        for dev in ready:
+        pressed = []
+        for dev in select.select(keys, [], [], 0.5)[0]:
             try:
-                if any(e.type == ecodes.EV_KEY and e.code == ecodes.KEY_ESC and e.value == 1 for e in dev.read()):
-                    stop.set()
+                pressed += [e.code for e in dev.read() if e.type == ecodes.EV_KEY and e.value == 1]
             except OSError:
                 keys.remove(dev)
+        if ecodes.KEY_ESC in pressed:
+            stop.set()
+        elif pressed and srv is None:
+            share = Share(args.root)  # new password
+            srv = start_server(share, args.port, args.host)
+            port = srv.server_address[1]
+        elif ecodes.KEY_P in pressed:
+            photos = not photos
 
 
 if __name__ == "__main__":
