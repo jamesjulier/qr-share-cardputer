@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.deb
+screen.png
+.DS_Store
